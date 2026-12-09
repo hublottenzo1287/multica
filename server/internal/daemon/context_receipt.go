@@ -28,6 +28,7 @@ const ContextReceiptSchemaVersion = 1
 const (
 	ReceiptKindRuntimeBrief         = "runtime_brief"
 	ReceiptKindAgentInstructions    = "agent_instructions"
+	ReceiptKindHardConstraints      = "hard_constraints"
 	ReceiptKindProjectDescription   = "project_description"
 	ReceiptKindExistingInstructions = "existing_instructions"
 	ReceiptKindTaskPrompt           = "task_prompt"
@@ -36,11 +37,12 @@ const (
 
 // Delivery modes.
 const (
-	ReceiptDeliveryFile     = "file"     // written to a file the runtime is expected to discover
-	ReceiptDeliveryInline   = "inline"   // passed as the turn's system prompt
-	ReceiptDeliveryPrompt   = "prompt"   // the turn input itself
-	ReceiptDeliveryEmbedded = "embedded" // a section inside another source (see Parent)
-	ReceiptDeliveryNone     = "none"     // built but the runtime has no channel for it
+	ReceiptDeliveryFile      = "file"      // written to a file the runtime is expected to discover
+	ReceiptDeliveryInline    = "inline"    // passed as the turn's system prompt
+	ReceiptDeliveryPrompt    = "prompt"    // the turn input itself
+	ReceiptDeliveryEmbedded  = "embedded"  // a section inside another source (see Parent)
+	ReceiptDeliveryDeveloper = "developer" // a developer-role message at thread start
+	ReceiptDeliveryNone      = "none"      // built but the runtime has no channel for it
 )
 
 // Load states, from strongest evidence to weakest.
@@ -66,7 +68,11 @@ type ContextReceipt struct {
 	Model          string `json:"model,omitempty"`
 	PromptBytes    int    `json:"prompt_bytes"`
 	BriefBytes     int    `json:"brief_bytes"`
-	BriefDelivery  string `json:"brief_delivery"`
+	// StableBriefBytes is the full stable context the model receives: the
+	// on-disk brief plus the developer message. Equal to BriefBytes when the
+	// split is off.
+	StableBriefBytes int    `json:"stable_brief_bytes,omitempty"`
+	BriefDelivery    string `json:"brief_delivery"`
 	// ResumedSession reports the turn continued a prior provider session, so
 	// the model also carries that session's history beyond what is listed.
 	ResumedSession bool `json:"resumed_session"`
@@ -130,20 +136,23 @@ func receiptHash(content string) string {
 // contextReceiptInput is everything buildContextReceipt reads. Gathered at the
 // launch site so the builder stays a pure function of its arguments.
 type contextReceiptInput struct {
-	Provider       string
-	RuntimeVersion string
-	CustomRuntime  bool
-	Model          string
-	WorkDir        string
-	Prompt         string
-	RuntimeBrief   string
-	InlineBrief    bool
-	BriefWritten   bool
-	ResumedSession bool
-	FreshRetry     bool
-	MCPConfig      json.RawMessage
-	TaskCtx        execenv.TaskContextForEnv
-	Skills         []execenv.SkillReceipt
+	Provider                 string
+	RuntimeVersion           string
+	CustomRuntime            bool
+	Model                    string
+	WorkDir                  string
+	Prompt                   string
+	RuntimeBrief             string
+	DeveloperIdentity        string
+	DeveloperHardConstraints string
+	DeveloperInstructions    string
+	InlineBrief              bool
+	BriefWritten             bool
+	ResumedSession           bool
+	FreshRetry               bool
+	MCPConfig                json.RawMessage
+	TaskCtx                  execenv.TaskContextForEnv
+	Skills                   []execenv.SkillReceipt
 	// ExistingInstructions is the repository's own content in the runtime
 	// config file, outside the managed block.
 	ExistingInstructions string
@@ -151,15 +160,16 @@ type contextReceiptInput struct {
 
 func buildContextReceipt(in contextReceiptInput) ContextReceipt {
 	r := ContextReceipt{
-		SchemaVersion:  ContextReceiptSchemaVersion,
-		Runtime:        in.Provider,
-		RuntimeVersion: in.RuntimeVersion,
-		Model:          in.Model,
-		PromptBytes:    len(in.Prompt),
-		BriefBytes:     len(in.RuntimeBrief),
-		ResumedSession: in.ResumedSession,
-		FreshRetry:     in.FreshRetry,
-		MCPServers:     receiptMCPServerNames(in.MCPConfig),
+		SchemaVersion:    ContextReceiptSchemaVersion,
+		Runtime:          in.Provider,
+		RuntimeVersion:   in.RuntimeVersion,
+		Model:            in.Model,
+		PromptBytes:      len(in.Prompt),
+		BriefBytes:       len(in.RuntimeBrief),
+		StableBriefBytes: len(in.RuntimeBrief) + len(in.DeveloperInstructions),
+		ResumedSession:   in.ResumedSession,
+		FreshRetry:       in.FreshRetry,
+		MCPServers:       receiptMCPServerNames(in.MCPConfig),
 	}
 
 	configPath := execenv.RuntimeConfigRelPath(in.WorkDir, in.Provider)
@@ -206,7 +216,23 @@ func buildContextReceipt(in contextReceiptInput) ContextReceipt {
 			VerifiedVersion: brief.VerifiedVersion,
 		})
 	}
-	embedded(ReceiptKindAgentInstructions, in.TaskCtx.AgentInstructions)
+	if in.DeveloperIdentity != "" {
+		developerSource := func(kind, content string) ContextReceiptSource {
+			return ContextReceiptSource{
+				Kind:     kind,
+				Bytes:    len(content),
+				SHA256:   receiptHash(content),
+				Delivery: ReceiptDeliveryDeveloper,
+				Load:     ReceiptLoadDelivered,
+			}
+		}
+		r.Sources = append(r.Sources, developerSource(ReceiptKindAgentInstructions, in.DeveloperIdentity))
+		if in.DeveloperHardConstraints != "" {
+			r.Sources = append(r.Sources, developerSource(ReceiptKindHardConstraints, in.DeveloperHardConstraints))
+		}
+	} else {
+		embedded(ReceiptKindAgentInstructions, in.TaskCtx.AgentInstructions)
+	}
 	embedded(ReceiptKindProjectDescription, in.TaskCtx.ProjectDescription)
 
 	if in.ExistingInstructions != "" && configPath != "" {

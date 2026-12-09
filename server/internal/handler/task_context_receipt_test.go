@@ -130,6 +130,46 @@ func TestTaskContextReceipt_RejectsMalformed(t *testing.T) {
 	}
 }
 
+func TestTaskContextReceipt_AcceptsDeveloperDelivery(t *testing.T) {
+	_, taskID := contextReceiptFixture(t, "developer")
+
+	receipt := sampleContextReceipt()
+	receipt["runtime"] = "codex"
+	receipt["stable_brief_bytes"] = 12345
+	receipt["sources"] = []map[string]any{
+		{"kind": "runtime_brief", "bytes": 19022, "sha256": "brief0000", "delivery": "file", "path": "AGENTS.md", "load": "verified"},
+		{"kind": "agent_instructions", "bytes": 4096, "sha256": "ident0000", "delivery": "developer", "load": "delivered"},
+		{"kind": "hard_constraints", "bytes": 1173, "sha256": "hard0000", "delivery": "developer", "load": "delivered"},
+	}
+	reportContextReceipt(t, taskID, receipt).Want(http.StatusNoContent)
+
+	var got contextReceiptResponse
+	getContextReceipt(t, taskID, testUserID).Want(http.StatusOK).JSON(&got)
+	if got.Receipt == nil || got.Receipt.StableBriefBytes != 12345 {
+		t.Fatalf("receipt = %+v", got.Receipt)
+	}
+	var identity, hard bool
+	for _, s := range got.Receipt.Sources {
+		if s.Kind == "agent_instructions" && s.Delivery == "developer" && s.Load == "delivered" {
+			identity = true
+		}
+		if s.Kind == "hard_constraints" && s.Delivery == "developer" && s.Load == "delivered" {
+			hard = true
+		}
+	}
+	if !identity || !hard {
+		t.Fatalf("developer rows missing: %+v", got.Receipt.Sources)
+	}
+}
+
+func TestTaskContextReceipt_RejectsNegativeStableBriefBytes(t *testing.T) {
+	_, taskID := contextReceiptFixture(t, "negative stable bytes")
+
+	receipt := sampleContextReceipt()
+	receipt["stable_brief_bytes"] = -1
+	reportContextReceipt(t, taskID, receipt).Want(http.StatusBadRequest)
+}
+
 func TestTaskContextReceipt_OtherWorkspaceDaemonCannotReport(t *testing.T) {
 	_, taskID := contextReceiptFixture(t)
 	req := withURLParam(newDaemonTokenRequest(http.MethodPost, "/api/daemon/tasks/"+taskID+"/context-receipt",

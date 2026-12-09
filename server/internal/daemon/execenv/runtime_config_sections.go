@@ -1,6 +1,7 @@
 package execenv
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -157,6 +158,90 @@ func writeWorkspaceContext(b *strings.Builder, ctx TaskContextForEnv) {
 	b.WriteString("## Workspace Context\n\n")
 	b.WriteString(ctxText)
 	b.WriteString("\n\n")
+}
+
+// AgentIdentitySegment renders exactly the Agent Identity section the brief
+// would have contained before the developer-instructions split: the heading,
+// the "You are: <agent>" line, and the agent's instructions body.
+func AgentIdentitySegment(ctx TaskContextForEnv) string {
+	var b strings.Builder
+	writeAgentIdentity(&b, ctx)
+	return b.String()
+}
+
+// WorkspaceContextSegment renders exactly the Workspace Context section the
+// brief would have contained before the developer-instructions split. The
+// trimmed form matches writeWorkspaceContext's on-disk bytes.
+func WorkspaceContextSegment(ctx TaskContextForEnv) string {
+	var b strings.Builder
+	writeWorkspaceContext(&b, ctx)
+	return b.String()
+}
+
+// hardConstraintsHeadingText is the Workspace Context subsection that travels
+// in the protected developer message. The match is byte-exact on purpose: a
+// renamed heading is a malformed workspace, not a legal empty subsection.
+const hardConstraintsHeadingText = "## 硬约束（任何任务都不得突破）"
+
+var errHardConstraintsMalformed = errors.New("hard-constraints subsection malformed")
+
+// hardConstraintsRange locates the single hard-constraints heading line inside
+// body and returns [start,end): start is the heading line start, end is the
+// start of the next line beginning with "## " (or len(body)).
+//
+// Fail-closed contract: a missing/renamed heading, a duplicated heading, or a
+// heading with a blank body is an error. Callers must fall back to full-file
+// delivery and must not write a developer fingerprint.
+func hardConstraintsRange(body string) (start, end int, err error) {
+	start = -1
+	if strings.HasPrefix(body, hardConstraintsHeadingText) {
+		start = 0
+	} else if i := strings.Index(body, "\n"+hardConstraintsHeadingText); i >= 0 {
+		start = i + 1
+	}
+	if start < 0 {
+		return 0, 0, fmt.Errorf("%w: heading missing", errHardConstraintsMalformed)
+	}
+	if strings.Contains(body[start+len(hardConstraintsHeadingText):], "\n"+hardConstraintsHeadingText) {
+		return 0, 0, fmt.Errorf("%w: heading duplicated", errHardConstraintsMalformed)
+	}
+	if rel := strings.Index(body[start:], "\n## "); rel >= 0 {
+		end = start + rel + 1
+	} else {
+		end = len(body)
+	}
+	// The segment always includes the heading line, so TrimSpace(hard) can
+	// never be empty. Strip the heading line first, then trim the body.
+	rest := body[start+len(hardConstraintsHeadingText) : end]
+	if i := strings.Index(rest, "\n"); i >= 0 {
+		rest = rest[i+1:] // drop the rest of the heading line
+	} else {
+		rest = ""
+	}
+	if strings.TrimSpace(rest) == "" {
+		return 0, 0, fmt.Errorf("%w: heading present but body blank", errHardConstraintsMalformed)
+	}
+	return start, end, nil
+}
+
+// HasHardConstraintsSection reports whether the workspace text has a valid,
+// non-empty hard-constraints subsection. It is false for malformed input on
+// purpose: callers must not treat that as "nothing to protect".
+func HasHardConstraintsSection(body string) bool {
+	_, _, err := hardConstraintsRange(body)
+	return err == nil
+}
+
+// HardConstraintsSegment returns the exact bytes of the subsection (heading
+// included, trailing blank line included). A malformed/missing subsection is
+// an error, never a silent empty string.
+func HardConstraintsSegment(ctx TaskContextForEnv) (string, error) {
+	body := strings.TrimRight(ctx.WorkspaceContext, " \t\r\n")
+	start, end, err := hardConstraintsRange(body)
+	if err != nil {
+		return "", err
+	}
+	return body[start:end], nil
 }
 
 // BuildConnectedAppsBlock renders the Connected Apps block for the per-turn
@@ -1132,4 +1217,56 @@ func buildMetaSkillContentSlim(provider string, ctx TaskContextForEnv) string {
 	writeOutput(&b, kind, ctx)
 
 	return b.String()
+}
+
+// buildMetaSkillContentSlimSplit builds the on-disk brief together with the
+// two protected developer segments: Agent Identity and the hard-constraints
+// subsection of Workspace Context. It builds the baseline text first and
+// subtracts the two protected segments, so byte equality with the unsplit
+// brief is structural rather than a re-implementation.
+//
+// Any inconsistency (empty identity, malformed hard section, baseline text not
+// found verbatim, byte-accounting mismatch) is an error. The caller falls back
+// to full-file delivery and must not write a developer fingerprint.
+func buildMetaSkillContentSlimSplit(provider string, ctx TaskContextForEnv) (brief, identity, hard string, err error) {
+	full := buildMetaSkillContentSlim(provider, ctx)
+
+	identity = AgentIdentitySegment(ctx)
+	if strings.TrimSpace(identity) == "" {
+		return "", "", "", fmt.Errorf("identity segment empty")
+	}
+
+	workspace := strings.TrimRight(ctx.WorkspaceContext, " \t\r\n")
+	start, end, err := hardConstraintsRange(workspace)
+	if err != nil {
+		return "", "", "", err
+	}
+	hard = workspace[start:end]
+
+	if strings.Count(full, workspace) != 1 {
+		return "", "", "", fmt.Errorf("workspace context not found exactly once in baseline")
+	}
+	base := strings.Index(full, workspace)
+	if base < 0 || full[base+start:base+end] != hard {
+		return "", "", "", fmt.Errorf("hard-constraints segment not found verbatim in baseline")
+	}
+	brief = full[:base+start] + full[base+end:]
+
+	if strings.Count(brief, identity) != 1 {
+		return "", "", "", fmt.Errorf("identity segment count != 1")
+	}
+	brief = strings.Replace(brief, identity, "", 1)
+	if len(brief)+len(identity)+len(hard) != len(full) {
+		return "", "", "", fmt.Errorf("brief byte accounting mismatch")
+	}
+	if strings.Contains(brief, hard) {
+		return "", "", "", fmt.Errorf("hard-constraints segment still present in brief")
+	}
+	if strings.Contains(brief, "## Agent Identity") {
+		return "", "", "", fmt.Errorf("identity heading still present in brief")
+	}
+	if strings.Contains(brief, hardConstraintsHeadingText) {
+		return "", "", "", fmt.Errorf("hard-constraints heading still present in brief")
+	}
+	return brief, identity, hard, nil
 }

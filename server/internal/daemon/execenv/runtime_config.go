@@ -192,6 +192,26 @@ func InjectRuntimeConfig(workDir, provider string, ctx TaskContextForEnv) (strin
 	return content, writeRuntimeConfigFile(path, content)
 }
 
+// InjectRuntimeConfigSplit writes the brief with Agent Identity and the
+// hard-constraints subsection removed, and returns those two segments for the
+// Codex developer message. The on-disk file therefore carries only the
+// workspace/project portion of the brief; callers must fall back to
+// InjectRuntimeConfig when this returns an error.
+func InjectRuntimeConfigSplit(workDir, provider string, ctx TaskContextForEnv) (brief, identity, hard string, err error) {
+	brief, identity, hard, err = buildMetaSkillContentSlimSplit(provider, ctx)
+	if err != nil {
+		return "", "", "", err
+	}
+	path := runtimeConfigPath(workDir, provider)
+	if path == "" {
+		return brief, identity, hard, nil
+	}
+	if err := writeRuntimeConfigFile(path, brief); err != nil {
+		return "", "", "", err
+	}
+	return brief, identity, hard, nil
+}
+
 // runtimeConfigPath returns the absolute path to the runtime config file that
 // InjectRuntimeConfig writes for the given provider, or "" when the provider
 // has no file-based config target. Centralising the mapping keeps Inject /

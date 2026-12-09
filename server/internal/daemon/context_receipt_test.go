@@ -120,6 +120,65 @@ func TestBuildContextReceiptFileDeliveredBrief(t *testing.T) {
 	}
 }
 
+func TestBuildContextReceiptDeveloperDelivery(t *testing.T) {
+	workDir := t.TempDir()
+	identity := "## Agent Identity\n\n**You are: architect**\n\nred line"
+	hard := "## 硬约束（任何任务都不得突破）\n\n- paper only\n\n"
+	r := buildContextReceipt(contextReceiptInput{
+		Provider:                 "codex",
+		RuntimeVersion:           "0.172.0",
+		WorkDir:                  workDir,
+		Prompt:                   "do it",
+		RuntimeBrief:             "brief without identity",
+		BriefWritten:             true,
+		DeveloperIdentity:        identity,
+		DeveloperHardConstraints: hard,
+		DeveloperInstructions:    identity + hard,
+		TaskCtx: execenv.TaskContextForEnv{
+			AgentInstructions: "red line",
+		},
+	})
+
+	if r.StableBriefBytes != len("brief without identity")+len(identity)+len(hard) {
+		t.Fatalf("stable brief bytes = %d", r.StableBriefBytes)
+	}
+	identityRow := receiptSource(t, r, ReceiptKindAgentInstructions, "")
+	if identityRow.Delivery != ReceiptDeliveryDeveloper || identityRow.Load != ReceiptLoadDelivered || identityRow.Bytes != len(identity) || identityRow.Parent != "" {
+		t.Fatalf("identity source = %+v", identityRow)
+	}
+	hardRow := receiptSource(t, r, ReceiptKindHardConstraints, "")
+	if hardRow.Delivery != ReceiptDeliveryDeveloper || hardRow.Load != ReceiptLoadDelivered || hardRow.Bytes != len(hard) || hardRow.Parent != "" {
+		t.Fatalf("hard-constraints source = %+v", hardRow)
+	}
+	for _, s := range r.Sources {
+		if s.Kind == ReceiptKindAgentInstructions && s.Delivery == ReceiptDeliveryEmbedded {
+			t.Fatalf("identity was also reported as embedded: %+v", s)
+		}
+	}
+}
+
+func TestBuildContextReceiptFileFallbackKeepsEmbeddedIdentity(t *testing.T) {
+	r := buildContextReceipt(contextReceiptInput{
+		Provider:     "codex",
+		WorkDir:      t.TempDir(),
+		RuntimeBrief: "full brief",
+		BriefWritten: true,
+		TaskCtx: execenv.TaskContextForEnv{
+			AgentInstructions: "embedded identity",
+		},
+	})
+	if r.StableBriefBytes != len("full brief") {
+		t.Fatalf("stable brief bytes = %d, want %d", r.StableBriefBytes, len("full brief"))
+	}
+	row := receiptSource(t, r, ReceiptKindAgentInstructions, "")
+	if row.Delivery != ReceiptDeliveryEmbedded || row.Parent != ReceiptKindRuntimeBrief {
+		t.Fatalf("identity source = %+v", row)
+	}
+	if receiptHasKind(r, ReceiptKindHardConstraints) {
+		t.Fatal("file fallback must not report a developer hard-constraints row")
+	}
+}
+
 func TestBuildContextReceiptLoadStates(t *testing.T) {
 	workDir := t.TempDir()
 	cases := []struct {
