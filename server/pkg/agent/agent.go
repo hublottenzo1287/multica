@@ -42,7 +42,13 @@ type ExecOptions struct {
 	//
 	// A backend must therefore NOT assume this is populated, and adding a new
 	// backend that only reads SystemPrompt will silently receive nothing.
-	SystemPrompt              string
+	SystemPrompt string
+	// DeveloperInstructions is the protected text delivered as a per-thread
+	// developer message: Agent Identity first, then the workspace
+	// hard-constraints subsection. Codex persists it at thread/start and does
+	// not apply updates on resume; the daemon enforces developer-hash gating.
+	// Empty keeps the legacy AGENTS.md delivery.
+	DeveloperInstructions     string
 	ThreadName                string
 	MaxTurns                  int
 	Timeout                   time.Duration

@@ -25,17 +25,18 @@ const (
 // the raw body) drops any field this server does not know, so the column only
 // ever holds metadata the reader is built for.
 type contextReceipt struct {
-	SchemaVersion  int                    `json:"schema_version"`
-	Runtime        string                 `json:"runtime"`
-	RuntimeVersion string                 `json:"runtime_version,omitempty"`
-	Model          string                 `json:"model,omitempty"`
-	PromptBytes    int                    `json:"prompt_bytes"`
-	BriefBytes     int                    `json:"brief_bytes"`
-	BriefDelivery  string                 `json:"brief_delivery"`
-	ResumedSession bool                   `json:"resumed_session"`
-	FreshRetry     bool                   `json:"fresh_retry,omitempty"`
-	MCPServers     []string               `json:"mcp_servers"`
-	Sources        []contextReceiptSource `json:"sources"`
+	SchemaVersion    int                    `json:"schema_version"`
+	Runtime          string                 `json:"runtime"`
+	RuntimeVersion   string                 `json:"runtime_version,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	PromptBytes      int                    `json:"prompt_bytes"`
+	BriefBytes       int                    `json:"brief_bytes"`
+	StableBriefBytes int                    `json:"stable_brief_bytes,omitempty"`
+	BriefDelivery    string                 `json:"brief_delivery"`
+	ResumedSession   bool                   `json:"resumed_session"`
+	FreshRetry       bool                   `json:"fresh_retry,omitempty"`
+	MCPServers       []string               `json:"mcp_servers"`
+	Sources          []contextReceiptSource `json:"sources"`
 }
 
 type contextReceiptSource struct {
@@ -57,7 +58,7 @@ func (c *contextReceipt) valid() bool {
 	if len(c.Sources) > maxContextReceiptSources || len(c.MCPServers) > maxContextReceiptMCP {
 		return false
 	}
-	if c.PromptBytes < 0 || c.BriefBytes < 0 {
+	if c.PromptBytes < 0 || c.BriefBytes < 0 || c.StableBriefBytes < 0 {
 		return false
 	}
 	for _, s := range []string{c.Runtime, c.RuntimeVersion, c.Model, c.BriefDelivery} {

@@ -9142,11 +9142,39 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 
 	// Build the runtime brief and inject it into the provider-specific
-	// instruction file when supported.
-	runtimeBrief, err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
-	runtimeBriefWritten := err == nil
-	if err != nil {
-		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
+	// instruction file when supported. For Codex workspaces in the allowlist,
+	// Agent Identity and the hard-constraints subsection travel as the
+	// developer message instead; a marker read/write failure blocks the run
+	// because resuming an old split thread after a rollback would keep the
+	// stale developer text.
+	splitRequested, splitRelevant, splitErr := d.codexSplitState(provider, task.WorkspaceID)
+	if splitErr != nil {
+		return TaskResult{Status: "blocked", Comment: splitErr.Error(), WorkDir: env.WorkDir, EnvRoot: env.RootDir}, nil
+	}
+	pb, injectErr := injectCodexProtectedBrief(provider, splitRequested, env.WorkDir, taskCtx, taskLog)
+	if injectErr != nil {
+		if splitRequested {
+			return TaskResult{Status: "blocked", Comment: injectErr.Error(), WorkDir: env.WorkDir, EnvRoot: env.RootDir}, nil
+		}
+		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", injectErr)
+	}
+	runtimeBrief := pb.Brief
+	runtimeBriefWritten := injectErr == nil
+	developerIdentity, developerHardConstraints := pb.Identity, pb.HardConstraints
+	deliveryMode := pb.Mode
+	developerInstructions := pb.Identity + pb.HardConstraints
+	developerHash := codexDeveloperHash(pb, taskCtx)
+	if provider == "codex" && splitRelevant && task.PriorSessionID != "" {
+		fp, fpErr := execenv.ReadCodexIdentityFingerprint(d.cfg.Profile, taskCtx)
+		if fresh, reason := codexIdentityGate(fp, fpErr, task.PriorSessionID, developerHash, deliveryMode); fresh {
+			taskLog.Warn("codex: developer fingerprint mismatch; starting a fresh thread",
+				"reason", reason, "prior_session_id", task.PriorSessionID,
+				"fingerprint_session_id", fp.SessionID, "developer_sha256", developerHash, "delivery_mode", deliveryMode)
+			task.PriorSessionID = ""
+			taskCtx.PriorSessionResumed = false
+			taskCtx.PriorSessionResumeUnavailable = true
+			task.PriorSessionResumeUnavailable = true
+		}
 	}
 	if env.LocalWorktree != nil {
 		if err := env.LocalWorktree.ProtectRuntimeConfig(provider); err != nil {
@@ -9360,12 +9388,16 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}()
 	retiredSessionID = gateOpenCodeResumeToSaneClock(ctx, &task, &taskCtx, provider, backendConfig, env.WorkDir, effectiveMcpConfig, taskLog)
 	if retiredSessionID != "" {
-		if freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); briefErr != nil {
+		freshPB, briefErr := injectCodexProtectedBrief(provider, splitRequested, env.WorkDir, taskCtx, taskLog)
+		if briefErr != nil {
 			return TaskResult{}, fmt.Errorf("prepare fresh OpenCode session after clock check: %w", briefErr)
-		} else {
-			runtimeBrief = freshBrief
-			runtimeBriefWritten = true
 		}
+		runtimeBrief = freshPB.Brief
+		runtimeBriefWritten = true
+		developerIdentity, developerHardConstraints = freshPB.Identity, freshPB.HardConstraints
+		deliveryMode = freshPB.Mode
+		developerInstructions = freshPB.Identity + freshPB.HardConstraints
+		developerHash = codexDeveloperHash(freshPB, taskCtx)
 		prompt, skillInvocation = buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
 	}
 	backend, err := agent.ResolveBackend(provider, backendConfig)
@@ -9479,7 +9511,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		OpenclawModelOverride:  openclawModelOverride,
 		ClaudeSettingsPath:     env.ClaudeSettingsPath,
 		QwenpawWorkspace:       env.QwenpawWorkspace,
-		WarmPoolBriefHash:      agent.HashWarmBrief(runtimeBrief),
+		DeveloperInstructions:  developerInstructions,
+		WarmPoolBriefHash:      codexWarmHash(runtimeBrief, developerInstructions),
 	}
 	// Some providers do not reliably load the per-task runtime config files we
 	// write into the task workdir:
@@ -9556,20 +9589,23 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// MUL-9013: record what this run is being handed, before it starts, so a
 	// run that dies early still has a receipt. Rebuilt for the cold retry.
 	receiptInput := contextReceiptInput{
-		Provider:             provider,
-		RuntimeVersion:       resolvedVersion,
-		CustomRuntime:        usesCustomProfileCommand,
-		Model:                model,
-		WorkDir:              env.WorkDir,
-		Prompt:               prompt,
-		RuntimeBrief:         runtimeBrief,
-		InlineBrief:          execOpts.SystemPrompt != "",
-		BriefWritten:         runtimeBriefWritten,
-		ResumedSession:       execOpts.ResumeSessionID != "",
-		MCPConfig:            mcpConfig,
-		TaskCtx:              taskCtx,
-		Skills:               env.SkillReceipts(provider, taskCtx.AgentSkills),
-		ExistingInstructions: execenv.ExistingRuntimeConfigContent(env.WorkDir, provider),
+		Provider:                 provider,
+		RuntimeVersion:           resolvedVersion,
+		CustomRuntime:            usesCustomProfileCommand,
+		Model:                    model,
+		WorkDir:                  env.WorkDir,
+		Prompt:                   prompt,
+		RuntimeBrief:             runtimeBrief,
+		InlineBrief:              execOpts.SystemPrompt != "",
+		BriefWritten:             runtimeBriefWritten,
+		DeveloperIdentity:        developerIdentity,
+		DeveloperHardConstraints: developerHardConstraints,
+		DeveloperInstructions:    developerInstructions,
+		ResumedSession:           execOpts.ResumeSessionID != "",
+		MCPConfig:                mcpConfig,
+		TaskCtx:                  taskCtx,
+		Skills:                   env.SkillReceipts(provider, taskCtx.AgentSkills),
+		ExistingInstructions:     execenv.ExistingRuntimeConfigContent(env.WorkDir, provider),
 	}
 	initialReceipt := buildContextReceipt(receiptInput)
 	preLaunchWG.Add(1)
@@ -9674,22 +9710,29 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		execOpts.ResumeContinuityNotice = ""
 		taskCtx.PriorSessionResumed = false
 		runtimeBriefWritten = false
-		freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
+		freshPB, briefErr := injectCodexProtectedBrief(provider, splitRequested, env.WorkDir, taskCtx, taskLog)
 		if briefErr != nil {
-			taskLog.Warn("execenv: re-inject cold runtime config for fresh retry failed (non-fatal)", "error", briefErr)
-		} else {
-			runtimeBrief = freshBrief
-			runtimeBriefWritten = true
-			if providerNeedsInlineSystemPrompt(provider) {
-				execOpts.SystemPrompt = runtimeBrief
-			}
+			return TaskResult{Status: "blocked", Comment: briefErr.Error(), WorkDir: env.WorkDir, EnvRoot: env.RootDir}, nil
+		}
+		runtimeBrief = freshPB.Brief
+		runtimeBriefWritten = true
+		developerIdentity, developerHardConstraints = freshPB.Identity, freshPB.HardConstraints
+		deliveryMode = freshPB.Mode
+		developerInstructions = freshPB.Identity + freshPB.HardConstraints
+		developerHash = codexDeveloperHash(freshPB, taskCtx)
+		execOpts.DeveloperInstructions = developerInstructions
+		if providerNeedsInlineSystemPrompt(provider) {
+			execOpts.SystemPrompt = runtimeBrief
 		}
 		freshPrompt, freshSkills := buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
 		execOpts.SkillInvocation = freshSkills
-		execOpts.WarmPoolBriefHash = agent.HashWarmBrief(runtimeBrief)
+		execOpts.WarmPoolBriefHash = codexWarmHash(runtimeBrief, developerInstructions)
 
 		receiptInput.Prompt = freshPrompt
-		receiptInput.RuntimeBrief = freshBrief
+		receiptInput.RuntimeBrief = freshPB.Brief
+		receiptInput.DeveloperIdentity = developerIdentity
+		receiptInput.DeveloperHardConstraints = developerHardConstraints
+		receiptInput.DeveloperInstructions = developerInstructions
 		receiptInput.InlineBrief = execOpts.SystemPrompt != ""
 		if receiptInput.InlineBrief {
 			// A failed file rewrite leaves the prior inline payload in use.
@@ -9801,6 +9844,22 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// returns (SessionID is already blanked above); reportTaskResult forwards it
 	// as session_rollout_missing on the terminal callback (MUL-5305).
 	defer func() { taskResult.SessionRolloutMissing = sessionRolloutMissing }()
+	// Persist which protected text this thread was started with, but only after
+	// a completed turn whose rollout is resumable. A failed run must not write a
+	// fingerprint: the next run would resume a thread whose developer message
+	// the daemon cannot prove.
+	persistCodexFingerprint := func() {
+		if provider != "codex" || !splitRelevant || result.SessionID == "" {
+			return
+		}
+		if err := execenv.WriteCodexIdentityFingerprint(d.cfg.Profile, taskCtx, execenv.CodexIdentityFingerprint{
+			SessionID:      result.SessionID,
+			IdentitySHA256: developerHash,
+			DeliveryMode:   deliveryMode,
+		}); err != nil {
+			taskLog.Warn("codex: write identity fingerprint failed; next run will start a fresh thread", "error", err)
+		}
+	}
 
 	switch result.Status {
 	case "cleanup_unconfirmed":
@@ -9816,6 +9875,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			// calls (e.g. posting comments via CLI, pushing code). Treat as
 			// a normal completion so the task is not incorrectly marked as
 			// blocked.
+			persistCodexFingerprint()
 			return TaskResult{
 				Status:    "completed",
 				Comment:   "",
@@ -9854,6 +9914,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			EnvRoot:   env.RootDir,
 			Usage:     usageEntries,
 		}
+		persistCodexFingerprint()
 		return taskResult, nil
 	case "timeout":
 		// Surface session_id/work_dir so the chat resume pointer is kept

@@ -153,11 +153,17 @@ type Config struct {
 	AgentToolWatchdog           time.Duration // force-stop a run when a single tool call stays in flight (silent) this long (0 = never force-stop during a tool call, which now also covers a live Cursor background shell); defaults to AgentIdleWatchdog, so operators tune one number unless they deliberately want a wider tool budget
 	ClaudeArgs                  []string
 	CodexArgs                   []string
-	CodebuddyArgs               []string
-	QwenArgs                    []string
-	DroidArgs                   []string
-	AmpArgs                     []string
-	QwenpawArgs                 []string
+	// CodexDeveloperInstructionsWorkspaces enables the protected split for the
+	// listed workspace UUIDs (MULTICA_CODEX_DEV_INSTRUCTIONS_WORKSPACES):
+	// Agent Identity plus the Workspace Context hard-constraints subsection
+	// travel as the Codex developer message instead of AGENTS.md.
+	// Empty/nil = disabled everywhere.
+	CodexDeveloperInstructionsWorkspaces map[string]bool
+	CodebuddyArgs                        []string
+	QwenArgs                             []string
+	DroidArgs                            []string
+	AmpArgs                              []string
+	QwenpawArgs                          []string
 
 	// ProfileCommandOverrides maps a custom runtime profile_id -> the absolute
 	// executable path to use for that profile on THIS machine (MUL-3284).
@@ -279,6 +285,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	codexDeveloperInstructionsWorkspaces := parseWorkspaceSet(os.Getenv("MULTICA_CODEX_DEV_INSTRUCTIONS_WORKSPACES"))
 	codebuddyArgs, err := shellArgsFromEnv("MULTICA_CODEBUDDY_ARGS")
 	if err != nil {
 		return Config{}, err
@@ -645,52 +652,53 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	}
 
 	return Config{
-		ServerBaseURL:                   serverBaseURL,
-		DaemonID:                        daemonID,
-		LegacyDaemonIDs:                 legacyDaemonIDs,
-		DeviceName:                      deviceName,
-		RuntimeName:                     runtimeName,
-		Profile:                         profile,
-		Agents:                          agents,
-		WorkspacesRoot:                  workspacesRoot,
-		GCEnabled:                       gcEnabled,
-		GCInterval:                      gcInterval,
-		GCTTL:                           gcTTL,
-		GCCompletedTaskTTL:              gcCompletedTaskTTL,
-		GCOrphanTTL:                     gcOrphanTTL,
-		GCArtifactTTL:                   gcArtifactTTL,
-		GCArtifactPatterns:              gcArtifactPatterns,
-		GCRepoTTL:                       gcRepoTTL,
-		GCRepoMaintenanceEnabled:        gcRepoMaintenanceEnabled,
-		GCCodexSessionTTL:               gcCodexSessionTTL,
-		GCHermesMemoryTTL:               gcHermesMemoryTTL,
-		GCHermesSessionTTL:              gcHermesSessionTTL,
-		GCTaskTempLegacyTTL:             gcTaskTempLegacyTTL,
-		AutoUpdateEnabled:               autoUpdateEnabled,
-		AutoUpdateCheckInterval:         autoUpdateInterval,
-		AutoReloadEnabled:               autoReloadEnabled,
-		HealthPort:                      healthPort,
-		MaxConcurrentTasks:              maxConcurrentTasks,
-		PollInterval:                    pollInterval,
-		WSClaimPollInterval:             wsClaimPollInterval,
-		HeartbeatInterval:               heartbeatInterval,
-		AgentTimeout:                    agentTimeout,
-		CodexSemanticInactivityTimeout:  codexSemanticInactivityTimeout,
-		CodexFirstTurnNoProgressTimeout: codexFirstTurnNoProgressTimeout,
-		CodexHandshakeTimeout:           codexHandshakeTimeout,
-		CodexTurnInterruptTimeout:       codexTurnInterruptTimeout,
-		CodexThreadHandshakeTimeout:     codexThreadHandshakeTimeout,
-		OpenCodeIdleWatchdog:            openCodeIdleWatchdog,
-		AgentIdleWatchdog:               agentIdleWatchdog,
-		AgentToolWatchdog:               agentToolWatchdog,
-		ClaudeArgs:                      claudeArgs,
-		CodexArgs:                       codexArgs,
-		CodebuddyArgs:                   codebuddyArgs,
-		QwenArgs:                        qwenArgs,
-		DroidArgs:                       droidArgs,
-		AmpArgs:                         ampArgs,
-		QwenpawArgs:                     qwenpawArgs,
-		ProfileCommandOverrides:         profileCommandOverrides,
+		ServerBaseURL:                        serverBaseURL,
+		DaemonID:                             daemonID,
+		LegacyDaemonIDs:                      legacyDaemonIDs,
+		DeviceName:                           deviceName,
+		RuntimeName:                          runtimeName,
+		Profile:                              profile,
+		Agents:                               agents,
+		WorkspacesRoot:                       workspacesRoot,
+		GCEnabled:                            gcEnabled,
+		GCInterval:                           gcInterval,
+		GCTTL:                                gcTTL,
+		GCCompletedTaskTTL:                   gcCompletedTaskTTL,
+		GCOrphanTTL:                          gcOrphanTTL,
+		GCArtifactTTL:                        gcArtifactTTL,
+		GCArtifactPatterns:                   gcArtifactPatterns,
+		GCRepoTTL:                            gcRepoTTL,
+		GCRepoMaintenanceEnabled:             gcRepoMaintenanceEnabled,
+		GCCodexSessionTTL:                    gcCodexSessionTTL,
+		GCHermesMemoryTTL:                    gcHermesMemoryTTL,
+		GCHermesSessionTTL:                   gcHermesSessionTTL,
+		GCTaskTempLegacyTTL:                  gcTaskTempLegacyTTL,
+		AutoUpdateEnabled:                    autoUpdateEnabled,
+		AutoUpdateCheckInterval:              autoUpdateInterval,
+		AutoReloadEnabled:                    autoReloadEnabled,
+		HealthPort:                           healthPort,
+		MaxConcurrentTasks:                   maxConcurrentTasks,
+		PollInterval:                         pollInterval,
+		WSClaimPollInterval:                  wsClaimPollInterval,
+		HeartbeatInterval:                    heartbeatInterval,
+		AgentTimeout:                         agentTimeout,
+		CodexSemanticInactivityTimeout:       codexSemanticInactivityTimeout,
+		CodexFirstTurnNoProgressTimeout:      codexFirstTurnNoProgressTimeout,
+		CodexHandshakeTimeout:                codexHandshakeTimeout,
+		CodexTurnInterruptTimeout:            codexTurnInterruptTimeout,
+		CodexThreadHandshakeTimeout:          codexThreadHandshakeTimeout,
+		OpenCodeIdleWatchdog:                 openCodeIdleWatchdog,
+		AgentIdleWatchdog:                    agentIdleWatchdog,
+		AgentToolWatchdog:                    agentToolWatchdog,
+		ClaudeArgs:                           claudeArgs,
+		CodexArgs:                            codexArgs,
+		CodexDeveloperInstructionsWorkspaces: codexDeveloperInstructionsWorkspaces,
+		CodebuddyArgs:                        codebuddyArgs,
+		QwenArgs:                             qwenArgs,
+		DroidArgs:                            droidArgs,
+		AmpArgs:                              ampArgs,
+		QwenpawArgs:                          qwenpawArgs,
+		ProfileCommandOverrides:              profileCommandOverrides,
 	}, nil
 }
 
@@ -817,6 +825,28 @@ func shellArgsFromEnv(name string) ([]string, error) {
 		return nil, fmt.Errorf("invalid %s: %w", name, err)
 	}
 	return args, nil
+}
+
+// parseWorkspaceSet parses a comma/space separated workspace UUID list for the
+// Codex developer-instructions allowlist. Empty input means "disabled
+// everywhere", never "all workspaces".
+func parseWorkspaceSet(raw string) map[string]bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	set := make(map[string]bool)
+	for _, field := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		if field != "" {
+			set[field] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
 }
 
 // resolveAgentExecutablePath returns the executable entry point the daemon

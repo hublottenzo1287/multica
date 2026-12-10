@@ -383,6 +383,9 @@ type codexBackend struct {
 func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
 	args := []string{"app-server", "--listen", "stdio://"}
 	launchArgs := NormalizeCodexLaunchArgs(opts.ExtraArgs, opts.CustomArgs, opts.McpConfig, logger)
+	if strings.TrimSpace(opts.DeveloperInstructions) != "" {
+		launchArgs = filterCodexDeveloperInstructionsOverrides(launchArgs, logger)
+	}
 	if opts.ServiceTier == codexFastServiceTier {
 		launchArgs = enforceCodexFastMode(launchArgs, logger)
 	}
@@ -505,6 +508,16 @@ func hasManagedCodexMcpConfig(raw json.RawMessage) bool {
 // overrides that would otherwise shadow what the MCP Tab writes into
 // `$CODEX_HOME/config.toml`.
 var codexManagedMcpConfigKeyRe = regexp.MustCompile(`^\s*mcp_servers(?:\s*\.|\s*=|\s*$)`)
+
+// codexManagedDeveloperInstructionsConfigKeyRe matches the daemon-owned
+// developer_instructions key. When the protected split is enabled the daemon is
+// the only writer; user -c/--config overrides are dropped, same mechanism as
+// mcp_servers, so the red-line text cannot be shadowed from custom_args.
+var codexManagedDeveloperInstructionsConfigKeyRe = regexp.MustCompile(`^\s*developer_instructions\s*(?:=|$)`)
+
+func filterCodexDeveloperInstructionsOverrides(args []string, logger *slog.Logger) []string {
+	return filterCodexConfigOverrides(args, codexManagedDeveloperInstructionsConfigKeyRe, "developer_instructions", logger)
+}
 
 var codexManagedFastModeConfigKeyRe = regexp.MustCompile(
 	`^\s*features\s*\.\s*fast_mode\s*(?:=|$)`)
@@ -1146,6 +1159,15 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// CustomArgs once an agent has a managed mcp_config.
 		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
 			return filterCodexCustomConfigOverrides(prefix, b.cfg.Logger)
+		})
+	}
+	if strings.TrimSpace(opts.DeveloperInstructions) != "" {
+		// The protected developer text is daemon-owned; a profile's fixed_args
+		// must not be able to replace it through -c/--config.
+		opts.ExtraArgs = filterCodexDeveloperInstructionsOverrides(opts.ExtraArgs, b.cfg.Logger)
+		opts.CustomArgs = filterCodexDeveloperInstructionsOverrides(opts.CustomArgs, b.cfg.Logger)
+		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
+			return filterCodexDeveloperInstructionsOverrides(prefix, b.cfg.Logger)
 		})
 	}
 	if opts.ServiceTier == codexFastServiceTier {
@@ -1868,9 +1890,14 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		// developerInstructions stays nil for the reason given on thread/start
 		// below.
 		resumeParams := map[string]any{
-			"threadId":              priorThreadID,
-			"cwd":                   opts.Cwd,
-			"model":                 nilIfEmpty(opts.Model),
+			"threadId": priorThreadID,
+			"cwd":      opts.Cwd,
+			"model":    nilIfEmpty(opts.Model),
+			// Codex persists developer instructions from thread/start and
+			// ignores updates on resume (probe 2026-12-04, codex-cli 0.172.0).
+			// The daemon gates resume on the identity fingerprint and starts a
+			// fresh thread on mismatch; resume is not a delivery channel for a
+			// changed developer message.
 			"developerInstructions": nil,
 			// Only omit history from the response, not the resumed model context.
 			// We need the thread ID, not an unbounded single-line turns payload.
@@ -1920,12 +1947,13 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		}
 	}
 
-	// developerInstructions is always nil: a thread started with this cwd loads
-	// the per-task AGENTS.md the daemon wrote there, so the runtime brief is
-	// already in context and inlining it would duplicate it on every turn.
-	// Confirmed end-to-end against codex-cli 0.144.6 driving the real
-	// app-server (thread/start -> turn/start) with developerInstructions unset
-	// (MUL-5392).
+	// developerInstructions stays null for legacy delivery: a thread started
+	// with this cwd loads the per-task AGENTS.md the daemon wrote there, so the
+	// runtime brief is already in context and inlining it would duplicate it on
+	// every turn. Confirmed end-to-end against codex-cli 0.144.6 driving the
+	// real app-server with developerInstructions unset (MUL-5392). The protected
+	// split inverts this for Agent Identity + the hard-constraints subsection:
+	// those bytes are removed from AGENTS.md and carried here instead.
 	startParams := map[string]any{
 		"model":                  nilIfEmpty(opts.Model),
 		"modelProvider":          nil,
@@ -1940,6 +1968,9 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		"includeApplyPatchTool":  nil,
 		"experimentalRawEvents":  false,
 		"persistExtendedHistory": true,
+	}
+	if opts.DeveloperInstructions != "" {
+		startParams["developerInstructions"] = opts.DeveloperInstructions
 	}
 	applyCodexReasoningEffort(startParams, opts.ThinkingLevel)
 	applyCodexServiceTier(startParams, opts.ServiceTier)
